@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import base64
 import os
 import re
 import threading
@@ -36,6 +37,103 @@ def assert_rendered(canvas: Locator, label: str) -> None:
         raise RuntimeError(f"{label} did not render waveform content: {stats}")
 
 
+# Record the actual Canvas paths drawn by the grouped renderer. Pixel counts
+# alone cannot tell whether a correctly colored lane contains the wrong bits.
+def install_group_trace_probe(page) -> None:
+    page.add_init_script("""
+        (() => {
+            const proto = CanvasRenderingContext2D.prototype;
+            const points = new WeakMap();
+            const isGroup = ctx => ctx.canvas.closest(".group-waveform-wrap");
+            const colors = new Set(["#157ad6", "#e09a16", "#9a5ac7", "#159776"]);
+            for (const name of ["setTransform", "beginPath", "moveTo", "lineTo", "stroke"]) {
+                const original = proto[name];
+                proto[name] = function (...args) {
+                    if (isGroup(this)) {
+                        if (name === "setTransform") this.canvas.__jointTraces = [];
+                        if (name === "beginPath") points.set(this, []);
+                        if (name === "moveTo" || name === "lineTo") {
+                            points.get(this)?.push([args[0], args[1]]);
+                        }
+                        if (name === "stroke" && colors.has(this.strokeStyle)) {
+                            const path = points.get(this) ?? [];
+                            const edges = [];
+                            for (let i = 1; i < path.length; i++) {
+                                const [previousX, previousY] = path[i - 1];
+                                const [x, y] = path[i];
+                                if (x === previousX && y !== previousY) {
+                                    edges.push([x, Math.sign(previousY - y)]);
+                                }
+                            }
+                            this.canvas.__jointTraces.push({
+                                color: this.strokeStyle,
+                                edges,
+                            });
+                        }
+                    }
+                    return original.apply(this, args);
+                };
+            }
+        })();
+    """)
+
+
+def assert_joint_channel_mapping(page) -> None:
+    canvas = page.locator(".group-waveform-wrap canvas")
+    group = page.evaluate(
+        "() => window.__ag32MockInvoke('get_synchronized_capture', {})"
+    )
+    samples = [
+        base64.b64decode(entry["frame"]["samplesBase64"])
+        for entry in group["frames"]
+    ]
+    colors = ["#157ad6", "#e09a16", "#9a5ac7", "#159776"]
+    if len(samples) != 2:
+        raise RuntimeError("Expected two mock frames for joint channel mapping")
+
+    try:
+        for channels in [(0, 1, 2, 3), (1, 2, 3), (3,)]:
+            for bit in range(4):
+                toggle = page.locator(f".channel-toggle.ch{bit + 1}")
+                if toggle.locator("input").is_checked() != (bit in channels):
+                    toggle.click()
+            page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+            observed = canvas.evaluate(
+                "canvas => ({width: canvas.width, traces: canvas.__jointTraces})"
+            )
+            traces = observed["traces"]
+            if len(traces) != len(samples) * len(channels):
+                raise RuntimeError(f"Joint visibility {channels}: wrong trace count")
+            # The plot uses the full viewport at DPR=1, with 126px left
+            # margin and 18px right margin. Recover sample indices from each
+            # vertical transition and compare polarity as well as position.
+            width = max(20, observed["width"] - 126 - 18)
+            for device_index, frame in enumerate(samples):
+                for lane, bit in enumerate(channels):
+                    trace = traces[device_index * len(channels) + lane]
+                    expected = [
+                        [i, 1 if frame[i] & (1 << bit) else -1]
+                        for i in range(1, len(frame))
+                        if (frame[i] ^ frame[i - 1]) & (1 << bit)
+                    ]
+                    actual = [
+                        [round((x - 126) / width * len(frame)), direction]
+                        for x, direction in trace["edges"]
+                    ]
+                    if trace["color"] != colors[bit] or actual != expected:
+                        raise RuntimeError(
+                            f"Joint visibility {channels}: device {device_index + 1} "
+                            f"CH{bit + 1} has wrong sample bits "
+                            f"(expected {len(expected)} edges, got {len(actual)})"
+                        )
+    finally:
+        for bit in range(4):
+            toggle = page.locator(f".channel-toggle.ch{bit + 1}")
+            if not toggle.locator("input").is_checked():
+                toggle.click()
+    print("Joint channel mapping PASS: two devices, all/show CH2-4/CH4 only")
+
+
 def main() -> None:
     OUT.mkdir(parents=True, exist_ok=True)
     server, url = resolve_url()
@@ -51,6 +149,7 @@ def main() -> None:
                 if message.type == "error"
                 else None,
             )
+            install_group_trace_probe(page)
             page.goto(url, wait_until="networkidle")
             page.get_by_role("heading", name="逻辑分析仪", exact=True).wait_for()
 
@@ -124,6 +223,7 @@ def main() -> None:
             page.get_by_text("2 台设备联合视图", exact=True).wait_for()
             page.get_by_text(re.compile("主机请求偏差")).first.wait_for()
             assert_rendered(page.locator(".group-waveform-wrap canvas"), "Joint waveform")
+            assert_joint_channel_mapping(page)
             page.screenshot(path=str(OUT / "group-1440.png"), full_page=True)
             page.get_by_role("button", name="多设备", exact=True).click()
 

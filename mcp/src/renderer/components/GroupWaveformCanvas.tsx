@@ -191,7 +191,7 @@ function draw(
       drawDigital(
         ctx,
         samples,
-        visibleChannels.indexOf(channel),
+        CHANNELS.indexOf(channel),
         COLORS[channel],
         left,
         top,
